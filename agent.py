@@ -3,11 +3,13 @@ Agent Session Logic
 ===================
 
 Core agent interaction functions for running autonomous coding sessions.
+Supports both single-agent and multi-agent modes.
 """
 
 import asyncio
+import json
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Dict, Any
 
 from claude_code_sdk import ClaudeSDKClient
 
@@ -18,6 +20,44 @@ from prompts import get_initializer_prompt, get_coding_prompt, copy_spec_to_proj
 
 # Configuration
 AUTO_CONTINUE_DELAY_SECONDS = 3
+
+
+def count_workstream_features(project_dir: Path, workstream_id: str) -> tuple[int, int]:
+    """
+    Count passing and total features for a specific workstream.
+
+    Args:
+        project_dir: Project directory
+        workstream_id: Workstream identifier
+
+    Returns:
+        (passing_count, total_count)
+    """
+    feature_file = project_dir / f"feature_list_{workstream_id}.json"
+
+    if not feature_file.exists():
+        return 0, 0
+
+    try:
+        with open(feature_file, "r") as f:
+            features = json.load(f)
+
+        total = len(features)
+        passing = sum(1 for f in features if f.get("passes", False))
+        return passing, total
+    except (json.JSONDecodeError, IOError):
+        return 0, 0
+
+
+def print_workstream_progress(project_dir: Path, workstream_id: str) -> None:
+    """Print progress for a specific workstream."""
+    passing, total = count_workstream_features(project_dir, workstream_id)
+
+    if total > 0:
+        percentage = (passing / total) * 100
+        print(f"\n[{workstream_id}] Progress: {passing}/{total} features ({percentage:.1f}%)")
+    else:
+        print(f"\n[{workstream_id}] Progress: feature list not yet created")
 
 
 async def run_agent_session(
@@ -204,3 +244,77 @@ async def run_autonomous_agent(
     print("-" * 70)
 
     print("\nDone!")
+
+
+async def run_coding_agent_session(
+    project_dir: Path,
+    workstream: Dict[str, Any],
+    model: str,
+    prompt: str,
+    agent_prefix: str = "",
+) -> tuple[str, str]:
+    """
+    Run a single coding agent session for a specific workstream.
+
+    This is used by the multi-agent orchestrator.
+
+    Args:
+        project_dir: Project directory
+        workstream: Workstream definition
+        model: Claude model to use
+        prompt: The prompt to send
+        agent_prefix: Prefix for log messages (e.g., workstream ID)
+
+    Returns:
+        (status, response_text)
+    """
+    prefix = f"[{agent_prefix}]" if agent_prefix else ""
+
+    print(f"{prefix} Starting session...")
+
+    try:
+        client = create_client(project_dir, model)
+
+        async with client:
+            await client.query(prompt)
+
+            response_text = ""
+            async for msg in client.receive_response():
+                msg_type = type(msg).__name__
+
+                if msg_type == "AssistantMessage" and hasattr(msg, "content"):
+                    for block in msg.content:
+                        block_type = type(block).__name__
+
+                        if block_type == "TextBlock" and hasattr(block, "text"):
+                            response_text += block.text
+                            print(block.text, end="", flush=True)
+                        elif block_type == "ToolUseBlock" and hasattr(block, "name"):
+                            print(f"\n{prefix}[Tool: {block.name}]", flush=True)
+                            if hasattr(block, "input"):
+                                input_str = str(block.input)
+                                if len(input_str) > 200:
+                                    print(f"   Input: {input_str[:200]}...", flush=True)
+
+                elif msg_type == "UserMessage" and hasattr(msg, "content"):
+                    for block in msg.content:
+                        block_type = type(block).__name__
+
+                        if block_type == "ToolResultBlock":
+                            result_content = getattr(block, "content", "")
+                            is_error = getattr(block, "is_error", False)
+
+                            if "blocked" in str(result_content).lower():
+                                print(f"   [BLOCKED] {result_content}", flush=True)
+                            elif is_error:
+                                error_str = str(result_content)[:500]
+                                print(f"   [Error] {error_str}", flush=True)
+                            else:
+                                print("   [Done]", flush=True)
+
+        print(f"\n{prefix} Session complete")
+        return "continue", response_text
+
+    except Exception as e:
+        print(f"\n{prefix} Error: {e}")
+        return "error", str(e)
